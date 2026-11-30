@@ -33,8 +33,10 @@
 // it just keeps the vanilla symptom. The notification is the one the engine already sends for
 // seats 0/1 from the same handler, on every peer, so it adds no new ordering either.
 //
-// ⚠ NOT SAVED. The save keeps the two-bit word; after a load the 3rd/4th human's dismissed entries
-// return once and can be dismissed again. Persisting it would mean a save-format extension.
+// ⚠ NOT IN THE SAVE. The save keeps the two-bit word. Since ThreeKingdoms-Coop#1, eventreload.cpp
+// snapshots this table when this process writes a save and adopts it back on the reload (every
+// manual battle is one). A save from disk instead gets a FLOOR: everything before the current turn
+// answers read and dismissed, except a message that still requires a response.
 //
 // ⚠ Lifetime: the table holds a manager pointer and reads `mgr+0x260` from the UI leaf without a
 // VirtualQuery, which is only safe because eventcursor.cpp's destructor and HUMAN_FACTIONS-load
@@ -77,6 +79,13 @@ static const uint8_t EXPECT_LOG_ERASE[] = {
     0x40,0x53, 0x48,0x83,0xEC,0x30, 0x48,0x89,0x6C,0x24,0x40, 0x48,0x8B,0xD9
 };
 
+// FUN_1414DA940(msg) -> AL: RequiresResponse, the DIL operand of the auto-open clause
+// `autoOpen && (!IsRead || RequiresResponse)` at 0x142F72210. A read-only visitor over msg+0x70
+// that answers 0 when there is no payload. Called, never hooked; verified before first use.
+//   48 83 EC 38   SUB RSP,0x38        48 8B 49 70   MOV RCX,[RCX+0x70]
+static constexpr uintptr_t RVA_REQUIRES_RESPONSE = 0x014DA940;
+static const uint8_t EXPECT_REQUIRES_RESPONSE[] = { 0x48,0x83,0xEC,0x38, 0x48,0x8B,0x49,0x70 };
+
 static constexpr size_t OFF_EVMGR_GENERATION = 0x260;  // u32, ++ at the end of FUN_14149F350
 static constexpr size_t OFF_EVMGR_OWNER      = 0x00;   // -> object whose +0x78 is the model
 static constexpr size_t OFF_OWNER_MODEL      = 0x78;
@@ -102,6 +111,20 @@ static std::atomic<bool> g_enabled{false};
 static std::atomic<bool> g_any{false};     // the UI leaf's lock-free early out
 static long g_stored = 0, g_duplicate = 0, g_stale = 0, g_full = 0, g_answered = 0, g_erases = 0;
 static long g_notifyRefused = 0, g_readStored = 0, g_readAnswered = 0;
+static long g_floorAnswered = 0, g_floorKeptResponse = 0;
+
+using RequiresResponseFn = uint8_t (*)(uintptr_t msg);
+static RequiresResponseFn g_requiresResponse = nullptr;   // set at install, after the byte check
+
+// ThreeKingdoms-Coop#1: the floor hides everything below it EXCEPT a message that still requires
+// a response. If the getter could not be verified, the floor answers nothing, which only costs the
+// old pile-up after a disk load, never a hidden dilemma.
+static bool floorMayAnswer(uintptr_t msg)
+{
+    if (!g_requiresResponse) return false;
+    if (g_requiresResponse(msg)) { InterlockedIncrement(&g_floorKeptResponse); return false; }
+    return true;
+}
 
 // The handler's own search, bound and all: linear over [data, data+count).
 static int registryIndexOf(uintptr_t mgr, uintptr_t faction)
@@ -139,6 +162,7 @@ static bool storeRefused(uintptr_t mgr, const uint32_t* key, uintptr_t faction, 
                          uint32_t* outGeneration)
 {
     if (!g_enabled.load(std::memory_order_relaxed)) return false;
+    eventReloadPoll(mgr);   // a restore waiting since the last load lands before anything is stored
     const int idx = registryIndexOf(mgr, faction);
     if (idx < NATIVE_DISMISS_SLOTS || idx >= DISMISS_SLOTS_MAX) return false;   // native, or not a human
 
@@ -190,7 +214,7 @@ static uint8_t isDismissedHook(uintptr_t msg, uintptr_t faction)
     const uint8_t native = g_origIsDismissed(msg, faction);
     if (native || !g_any.load(std::memory_order_relaxed) || !g_enabled.load(std::memory_order_relaxed))
         return native;
-    bool answer = false;
+    bool answer = false, floor = false;
     AcquireSRWLockShared(&g_lock);
     if (g_table.knowsFaction(faction)) {
         // The engine just dereferenced msg; mgr is kept alive by the lifetime reset (header note).
@@ -198,9 +222,11 @@ static uint8_t isDismissedHook(uintptr_t msg, uintptr_t faction)
         const uint32_t index      = *(const uint32_t*)(msg + OFF_MSG_INDEX);
         const uint32_t current    = *(const uint32_t*)(g_table.mgr + OFF_EVMGR_GENERATION);
         answer = g_table.query(g_table.mgr, faction, generation, index, current);
+        if (!answer) floor = g_table.belowFloor(g_table.mgr, faction, generation, index, current);
     }
     ReleaseSRWLockShared(&g_lock);
     if (answer) InterlockedIncrement(&g_answered);
+    else if (floor && floorMayAnswer(msg)) { InterlockedIncrement(&g_floorAnswered); answer = true; }
     return answer ? 1 : native;
 }
 
@@ -213,7 +239,7 @@ bool eventSideAnswersRead(uintptr_t msg, uintptr_t faction)
     if (!msg || !faction || !g_any.load(std::memory_order_relaxed) ||
         !g_enabled.load(std::memory_order_relaxed))
         return false;
-    bool answer = false;
+    bool answer = false, floor = false;
     AcquireSRWLockShared(&g_lock);
     if (g_table.knowsFaction(faction)) {
         const uint32_t generation = *(const uint32_t*)(msg + OFF_MSG_GENERATION);
@@ -221,8 +247,12 @@ bool eventSideAnswersRead(uintptr_t msg, uintptr_t faction)
         const uint32_t current    = *(const uint32_t*)(g_table.mgr + OFF_EVMGR_GENERATION);
         answer = g_table.query(g_table.mgr, faction, generation, index, current,
                                eventdismiss::kRead | eventdismiss::kDismissed);
+        if (!answer) floor = g_table.belowFloor(g_table.mgr, faction, generation, index, current);
     }
     ReleaseSRWLockShared(&g_lock);
+    // The auto-open clause keeps `|| RequiresResponse` itself, so a floor READ cannot suppress a
+    // required response there either; floorMayAnswer is the same rule as the list, kept uniform.
+    if (!answer && floor && floorMayAnswer(msg)) { InterlockedIncrement(&g_floorAnswered); answer = true; }
     if (answer) InterlockedIncrement(&g_readAnswered);
     return answer;
 }
@@ -230,6 +260,9 @@ bool eventSideAnswersRead(uintptr_t msg, uintptr_t faction)
 static void logEraseHook(uintptr_t log, uint32_t start, uint32_t len)
 {
     g_origErase(log, start, len);
+    // The engine compensates only its own two cursors and the turn-index array for this shift.
+    // Seats 2+ keep theirs in eventcursor's side table, so it is replayed there too, table or not.
+    eventCursorOnErase(log, start, len);
     if (!g_any.load(std::memory_order_relaxed)) return;
     AcquireSRWLockExclusive(&g_lock);
     if (log && log == g_table.mgr) {
@@ -250,8 +283,47 @@ void eventDismissReset(uintptr_t mgr)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+// ThreeKingdoms-Coop#1 — eventreload's view of the table. Export copies what `mgr` holds; adopt
+// replaces the table with a restored copy for the manager the loader just filled.
+size_t eventDismissExport(uintptr_t mgr, eventdismiss::Entry* out, size_t max,
+                          eventdismiss::Floor* floors, size_t& nFloors)
+{
+    size_t n = 0;
+    nFloors = 0;
+    AcquireSRWLockShared(&g_lock);
+    if (mgr && mgr == g_table.mgr) {
+        for (size_t i = 0; i < g_table.entries && n < max; ++i) out[n++] = g_table.items[i];
+        for (size_t i = 0; i < g_table.floors; ++i) floors[nFloors++] = g_table.floor[i];
+    }
+    ReleaseSRWLockShared(&g_lock);
+    return n;
+}
+
+size_t eventDismissAdopt(uintptr_t mgr, const eventdismiss::Entry* in, size_t n,
+                         const eventdismiss::Floor* floors, size_t nFloors)
+{
+    size_t kept = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    g_table.reset();
+    g_table.adopt(mgr);
+    for (size_t i = 0; i < n; ++i)
+        if (g_table.put(in[i].faction, in[i].index, in[i].flags)) ++kept;
+    for (size_t i = 0; i < nFloors; ++i) g_table.setFloor(floors[i].faction, floors[i].index);
+    g_any.store(!g_table.empty(), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&g_lock);
+    return kept;
+}
+
 bool installEventDismissHooks()
 {
+    // RequiresResponse is only called, from the floor path; an unverified getter disables the
+    // floor rather than the hooks.
+    uint8_t rr[sizeof(EXPECT_REQUIRES_RESPONSE)] = {};
+    if (safeRead((void*)(g_base + RVA_REQUIRES_RESPONSE), rr, sizeof(rr)) &&
+        !memcmp(rr, EXPECT_REQUIRES_RESPONSE, sizeof(rr)))
+        g_requiresResponse = (RequiresResponseFn)(g_base + RVA_REQUIRES_RESPONSE);
+    else
+        diagLogf("Event dismissal: RequiresResponse signature mismatch; the reload floor stays off");
     // Bookkeeping first, the writer last: an erase or a query with an empty table is a no-op.
     if (!detourInstall(g_eraseDetour, g_base + RVA_LOG_ERASE, sizeof(EXPECT_LOG_ERASE),
                        EXPECT_LOG_ERASE, (uintptr_t)&logEraseHook, (void**)&g_origErase,
@@ -325,5 +397,13 @@ void reportEventDismiss()
     logf("  answered=%ld erases replayed=%ld notify refused=%ld | reads stored=%ld "
          "auto-open answered read=%ld", g_answered, g_erases, g_notifyRefused, g_readStored,
          g_readAnswered);
+    size_t floors = 0;
+    AcquireSRWLockShared(&g_lock);
+    floors = g_table.floors;
+    ReleaseSRWLockShared(&g_lock);
+    logf("  reload floor: %s, floors=%zu answered=%ld kept (requires response)=%ld",
+         g_requiresResponse ? "available" : "OFF (getter unverified)", floors, g_floorAnswered,
+         g_floorKeptResponse);
+    reportEventReload();
 }
 #endif

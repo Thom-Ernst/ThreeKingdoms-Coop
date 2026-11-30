@@ -1867,7 +1867,7 @@ static void drainAnswerRequestInner(long idx)
 //  ticker fires nothing, forever, and the decision is never presented: B1's exact description.
 //
 //  ★ THE WHOLE FUNCTION WAS DISASSEMBLED OUT OF A DUMP (2026-08-09,
-//  `PWL12_20260809-133253_healthy-dilemma-displayed.dmp`). It is exactly NINE PANEL CHECKS followed
+//  `test-host_20260809-133253_healthy-dilemma-displayed.dmp`). It is exactly NINE PANEL CHECKS followed
 //  by FOUR NUMERIC CONDITIONS, and nothing else — that is now counted, not assumed:
 //
 //      142F4966A  MOV RAX, [0x1443CFA50]          ; ⚠ the root is RELOADED HERE. Earlier write-ups

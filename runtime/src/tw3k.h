@@ -319,6 +319,23 @@ bool eventSideAnswersRead(uintptr_t msg, uintptr_t faction);
 void reportEventDismiss();
 bool eventDismissEnabled();             // debug: `feed dismiss`
 bool setEventDismissEnabled(bool on);
+// ---------------------------------------------------------------- eventreload.cpp
+// ThreeKingdoms-Coop#1: a manual battle is a save and reload, and so is loading a save, and both
+// cleared every 3rd/4th-human event cursor and dismissal. The saver hook snapshots them; the loader
+// hook arms a restore (same save) or a floor (a save from disk) that the next campaign-thread
+// hook applies. Install after the dismissal hooks: it writes into both tables.
+bool installEventReloadHooks();
+void removeEventReloadHooks();
+void eventReloadPoll(uintptr_t mgr);     // cheap when nothing is pending
+void reportEventReload();
+// eventcursor.cpp's doors for it.
+bool eventLogWords(uintptr_t mgr, uint32_t& words);
+bool eventLatestIndex(uintptr_t mgr, uint32_t& out);
+uintptr_t eventCursorLiveManager(uintptr_t* model);
+bool eventCursorIsHuman(uintptr_t model, uintptr_t faction);
+void eventCursorOnErase(uintptr_t mgr, uint32_t start, uint32_t len);
+size_t eventCursorExport(uintptr_t mgr, uintptr_t* faction, uint32_t* cursor, size_t max);
+bool eventCursorAdopt(uintptr_t mgr, uintptr_t faction, uint32_t cursor);
 // ---------------------------------------------------------------- telestration.cpp
 // #47/#50: pings and battle field-lines are ONE subsystem — internally **telestration** — and it
 // admits a fixed participant set chosen once at battle construction. Measured rule (§6uuu.38):

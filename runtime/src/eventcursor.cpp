@@ -51,14 +51,16 @@
 //     refused outright rather than repaired — see the log line, and raise this deliberately if the
 //     project ever goes past four humans.
 //  3. **Nothing here raises the count.** That is still the unlocated writer's job (§6uuu.23).
-//  4. The save file carries two cursors. A third human's watermark therefore does NOT persist —
-//     after a load they re-scan the event log from zero; the
-//     exclusion list ("factions that have already had this event") is what actually dedups. That is
-//     a known, deliberate behaviour difference, not an oversight.
+//  4. The save file carries two cursors. A third human's watermark is not in the save. Rescanning
+//     from zero after a load was the old behaviour, and it flooded the feed, because for seats 2+
+//     the exclusion state (READ/DISMISSED) is not in the save either. Since ThreeKingdoms-Coop#1,
+//     eventreload.cpp restores the watermark when this process wrote the save (every manual battle).
+//     For a save from disk it puts the watermark at the current turn's start.
 // ============================================================================================
 
 #include "tw3k.h"
 #include "offsets.h"
+#include "eventreload.h"
 
 // ------------------------------------------------------------------ sites, verified byte for byte
 
@@ -315,6 +317,7 @@ static bool latestEventIndex(uintptr_t mgr, uint32_t& out)
 // >= 2 is what cost a session.
 static void cursorWriteHook(uintptr_t mgr, uintptr_t faction)
 {
+    eventReloadPoll(mgr);
     const int idx = registryIndexOf(mgr, faction);
 
     // The engine's own slots, untouched — and the only path that exists below three humans.
@@ -355,6 +358,7 @@ static Detour    g_collectDetour;
 
 static uintptr_t collectHook(uintptr_t mgr, uintptr_t out, uintptr_t faction, uintptr_t p4)
 {
+    eventReloadPoll(mgr);   // after a load, restore seats 2+ before the first collection reads them
     const int idx = registryIndexOf(mgr, faction);
     if (idx < 0 || idx < (int)EVMGR_CURSOR_SLOTS || idx >= (int)CURSOR_SLOTS_MAX)
         return g_origCollect(mgr, out, faction, p4);
@@ -368,9 +372,12 @@ static uintptr_t collectHook(uintptr_t mgr, uintptr_t out, uintptr_t faction, ui
     const SideCursor* s = sideFind(mgr, faction);
     uint32_t v = s ? s->cursor : 0u;
     // The collector trusts this bound in its first pass. Compaction or an earlier save may
-    // shorten the log; never lend a watermark beyond the current logical record count (+0x30).
+    // shorten the log; never lend a watermark beyond the log's length.
+    // ❌ FIXED (ThreeKingdoms-Coop#1): this compared against `+0x30` alone, which is only the
+    // fill of the LAST 0x7F8-word chunk. Past 2040 words a valid cursor read as out of range and
+    // was reset to 0, so the 3rd/4th human re-collected the whole log, late in every campaign.
     uint32_t end = 0;
-    if (!readAt(mgr + 0x30, end) || v > end) {
+    if (!eventLogWords(mgr, end) || v > end) {
         v = 0;
         ++g_sideOutOfRange;
         if (SideCursor* stale = sideFind(mgr, faction)) stale->cursor = 0;
@@ -1194,3 +1201,46 @@ void reportHumanFactionCountHold()
              g_holdWrites);
 }
 #endif
+
+// ------------------------------------------------------------------ ThreeKingdoms-Coop#1: reload
+//
+// eventreload.cpp snapshots and restores seats 2+ across a save/load. It needs the side cursors
+// and the membership test that live here; these are the only doors in.
+
+// The log length in words: `+0x24` is the number of chunks, `+0x30` the last chunk's fill.
+bool eventLogWords(uintptr_t mgr, uint32_t& words)
+{
+    uint32_t chunks = 0, fill = 0;
+    if (!mgr || !readAt(mgr + 0x24, chunks) || !readAt(mgr + 0x30, fill)) return false;
+    return eventreload::logWords(chunks, fill, words);
+}
+
+bool eventLatestIndex(uintptr_t mgr, uint32_t& out) { return latestEventIndex(mgr, out); }
+
+uintptr_t eventCursorLiveManager(uintptr_t* model) { return resolveEventMgr(model); }
+
+bool eventCursorIsHuman(uintptr_t model, uintptr_t faction) { return isRealHumanFaction(model, faction); }
+
+// The log erase shifts every later index down; the engine fixes its own two cursors, we fix ours.
+void eventCursorOnErase(uintptr_t mgr, uint32_t start, uint32_t len)
+{
+    if (!mgr || !len) return;
+    for (auto& s : g_side)
+        if (s.used && s.manager == mgr) s.cursor = eventreload::afterErase(s.cursor, start, len);
+}
+
+size_t eventCursorExport(uintptr_t mgr, uintptr_t* faction, uint32_t* cursor, size_t max)
+{
+    size_t n = 0;
+    for (const auto& s : g_side)
+        if (s.used && s.manager == mgr && n < max) { faction[n] = s.faction; cursor[n] = s.cursor; ++n; }
+    return n;
+}
+
+bool eventCursorAdopt(uintptr_t mgr, uintptr_t faction, uint32_t cursor)
+{
+    SideCursor* s = sideFindOrAdd(mgr, faction);
+    if (!s) { ++g_sideFull; return false; }
+    s->cursor = cursor;
+    return true;
+}

@@ -94,7 +94,7 @@ struct CaVec32 { uint32_t capacity; uint32_t count; int32_t* data; };
 //
 // ★ MEASURED, and it is the opposite of what wiki/multiplayer.md's command table used to say: the
 // share list and `0xA9`'s target are **slot indices**. From the host's own log of that session
-// (`tklogs/tw3k_coop_PWD11_20260808-002646.log`), where the players were ids 0/1/2 seated 0/3/1:
+// (`tklogs/tw3k_coop_test-host_20260808-002646.log`), where the players were ids 0/1/2 seated 0/3/1:
 //
 //     >>> SHARE PLAYER LIST: count=2      list[0] = 1      list[1] = 3
 //
@@ -1046,7 +1046,7 @@ static void shareUnitsHook(void* mgr)
         // filled it. Every CanGiftToPlayer query then found g_recipient[] still all -1 and answered
         // false, so the panel rendered with every button dead — the fail-invisible mode this
         // feature exists to avoid. Measured end to end on the first battle of 2026-08-12
-        // (tw3k_coop_PWD11_20260812-212057.log):
+        // (tw3k_coop_test-host_20260812-212057.log):
         //
         //     21:44:58.861  click 1 -> GiftPanelOpen TRUE          (list never built)
         //     21:44:58.927  CanGiftToPlayer0..3 calls #1-3 -> false

@@ -66,7 +66,10 @@ static uintptr_t fakeCollect(uintptr_t mgr,uintptr_t out,uintptr_t,uintptr_t) {
     return out;
 }
 static auto g_origCollect = &fakeCollect;
+static void eventReloadPoll(uintptr_t) {}  // ThreeKingdoms-Coop#1: nothing armed in this fixture
+#include "eventreload.h"
 '''
+code += function(event, 'eventLogWords')   # the real bound: last chunk index * 0x7F8 + its fill
 code += function(event, 'collectHook')
 code += r'''
 static constexpr DWORD PAGE_EXECUTE_READWRITE=0x40, PAGE_EXECUTE_READ=0x20;
@@ -120,7 +123,7 @@ int main() {
     resetSideCursors(0); assert(!sideFind(0x1000,0x20000)); assert(g_dismissReset==0);
 
     uintptr_t mgr=(uintptr_t)managerMemory;
-    *(uint32_t*)(mgr+0x30)=250;
+    *(uint32_t*)(mgr+0x24)=1; *(uint32_t*)(mgr+0x30)=250;   // one chunk, 250 words
     *(uint64_t*)(mgr+BORROW_OFF)=0x12345678000000EBull;
     auto* cursor=sideFindOrAdd(mgr,0x20000); cursor->cursor=900;
     assert(collectHook(mgr,123,0x20000,0)==123 && observedCursor==0);
@@ -130,6 +133,14 @@ int main() {
     currentIndex=1; *(uint32_t*)(mgr+0x1F4)=17;
     collectHook(mgr,123,0x20000,0); assert(observedCursor==17);
     assert(collectCalls==3);
+    // ThreeKingdoms-Coop#1: +0x30 is only the LAST chunk's fill and +0x24 the chunk count. Two
+    // chunks, the last holding 250, is 2290 words: a cursor of 2100 must be served, not reset to 0.
+    currentIndex=2; *(uint32_t*)(mgr+0x24)=2; cursor->cursor=2100;
+    collectHook(mgr,123,0x20000,0); assert(observedCursor==2100 && cursor->cursor==2100);
+    assert(g_sideOutOfRange==1);
+    cursor->cursor=2291; collectHook(mgr,123,0x20000,0);          // one past the end: reset
+    assert(observedCursor==0 && cursor->cursor==0 && g_sideOutOfRange==2);
+    *(uint32_t*)(mgr+0x24)=1; currentIndex=1;
     puts("PASS: 12 cursor lifetimes, reused addresses, owner isolation, load reset, earlier-save bounds, vanilla slots");
 
     const char* why=nullptr;

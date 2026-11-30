@@ -25,15 +25,56 @@ constexpr size_t maxEntries = 8192;
 enum : uint32_t { kDismissed = 1u, kRead = 2u };
 struct Entry { uintptr_t faction; uint32_t index; uint32_t flags; };
 
+// ThreeKingdoms-Coop#1: after a load with no snapshot (a save from disk), everything below a
+// faction's floor counts as read and dismissed. The hook still shows an entry that requires a
+// response, so an unanswered dilemma cannot be hidden by it.
+struct Floor { uintptr_t faction; uint32_t index; };
+constexpr size_t maxFloors = 4;
+
 struct Table {
     uintptr_t mgr = 0;
     bool eraseSeen = false;
     uint32_t eraseGeneration = 0;   // manager generation during the latest erase
     size_t entries = 0;
     Entry items[maxEntries] = {};   // sorted by (faction, index)
+    size_t floors = 0;
+    Floor floor[maxFloors] = {};
 
-    void reset() { mgr = 0; eraseSeen = false; eraseGeneration = 0; entries = 0; }
-    bool empty() const { return entries == 0; }
+    void reset() { mgr = 0; eraseSeen = false; eraseGeneration = 0; entries = 0; floors = 0; }
+    bool empty() const { return entries == 0 && floors == 0; }
+
+    // Restore after a reload: no generation test (the command that stored it is long gone) and a
+    // clean erase state, since the restored indices are the loaded log's own.
+    void adopt(uintptr_t manager) {
+        if (manager != mgr) { reset(); mgr = manager; }
+        eraseSeen = false; eraseGeneration = 0;
+    }
+    bool put(uintptr_t faction, uint32_t index, uint32_t flags) {
+        if (!mgr || !faction || !flags) return false;
+        const size_t at = lowerBound(faction, index);
+        if (at < entries && items[at].faction == faction && items[at].index == index) {
+            items[at].flags |= flags;
+            return true;
+        }
+        if (entries >= maxEntries) return false;
+        for (size_t i = entries; i > at; --i) items[i] = items[i - 1];
+        items[at] = Entry{ faction, index, flags };
+        ++entries;
+        return true;
+    }
+    bool setFloor(uintptr_t faction, uint32_t index) {
+        if (!mgr || !faction) return false;
+        for (size_t i = 0; i < floors; ++i)
+            if (floor[i].faction == faction) { floor[i].index = index; return true; }
+        if (floors >= maxFloors) return false;
+        floor[floors++] = Floor{ faction, index };
+        return true;
+    }
+    bool floorOf(uintptr_t faction, uint32_t& out) const {
+        for (size_t i = 0; i < floors; ++i)
+            if (floor[i].faction == faction) { out = floor[i].index; return true; }
+        return false;
+    }
 
     size_t lowerBound(uintptr_t faction, uint32_t index) const {
         size_t lo = 0, hi = entries;
@@ -88,6 +129,12 @@ struct Table {
             items[kept++] = e;
         }
         entries = kept;
+        // Same rule as a cursor: past the run it moves down, inside it it lands on `start`.
+        for (size_t i = 0; i < floors; ++i) {
+            uint32_t& f = floor[i].index;
+            if (uint64_t(f) >= end) f -= len;
+            else if (f > start) f = start;
+        }
     }
 
     // A materialized message stamps the generation it was built in (+0x88) beside its log index
@@ -99,10 +146,28 @@ struct Table {
         return contains(faction, index, mask);
     }
 
+    // Below the faction's floor, same numbering rule as query(). The caller decides whether the
+    // message is one the floor may answer for (it must not require a response).
+    bool belowFloor(uintptr_t manager, uintptr_t faction, uint32_t generation, uint32_t index,
+                    uint32_t currentGeneration) const {
+        if (!manager || manager != mgr || generation != currentGeneration) return false;
+        if (eraseSeen && eraseGeneration == currentGeneration) return false;
+        uint32_t f = 0;
+        return floorOf(faction, f) && index < f;
+    }
+
     bool knowsFaction(uintptr_t faction) const {
+        uint32_t f = 0;
+        if (floorOf(faction, f)) return true;
         const size_t at = lowerBound(faction, 0);
         return at < entries && items[at].faction == faction;
     }
 };
 
 }
+
+// ThreeKingdoms-Coop#1 — eventreload.cpp's view of the table (implemented in eventdismiss.cpp).
+size_t eventDismissExport(uintptr_t mgr, eventdismiss::Entry* out, size_t max,
+                          eventdismiss::Floor* floors, size_t& nFloors);
+size_t eventDismissAdopt(uintptr_t mgr, const eventdismiss::Entry* in, size_t n,
+                         const eventdismiss::Floor* floors, size_t nFloors);

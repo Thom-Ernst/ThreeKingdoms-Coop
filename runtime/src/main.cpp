@@ -936,8 +936,15 @@ static DWORD WINAPI probeThread(LPVOID)
                  why ? why : "preconditions not met");
 
         // #105 depends on the cursor hooks' manager-lifetime resets, so it installs only here.
-        if (installEventDismissHooks())
+        if (installEventDismissHooks()) {
             logf("Event dismissal: installed — a 3rd/4th player's right-clicked feed entries stay dismissed.");
+            // ThreeKingdoms-Coop#1: it fills both tables above, so only after both exist. Its
+            // install lines are diagnostics so the release log whitelist is unchanged.
+            if (installEventReloadHooks())
+                diagLogf("Event reload: installed — a 3rd/4th player's feed survives battles and loads.");
+            else
+                diagLogf("Event reload: NOT installed — a 3rd/4th player's old events return after a battle or load.");
+        }
         else
             logf("Event dismissal: NOT installed — a 3rd/4th player's right-clicked feed entries will return.");
     }
@@ -1201,6 +1208,7 @@ static DWORD WINAPI probeThread(LPVOID)
             removeJoinHook(); removeSeatHook(); removePanelHook();
             removeSlotChangedHook(); removeShareHook(); removeHudCtorHook();
             removeBattleRoleHook(); removeCommandExecHook();
+            removeEventReloadHooks();   // #1 — first: it writes into both tables below
             removeEventDismissHooks();  // #105 — before the cursor hooks: their lifetime hooks guard its table
             removeEventCursorHooks();
             removeTelestrationHook();   // #47/#50 — read-only, and see the note below on why that
@@ -1333,6 +1341,7 @@ static DWORD WINAPI probeThread(LPVOID)
 #ifndef TW3K_RELEASE
     removeCommandExecHook();
 #endif
+    removeEventReloadHooks();   // #1 — first: it writes into both tables below
     removeEventDismissHooks();  // #105 — before the cursor hooks that keep its table's manager alive
     removeEventCursorHooks();
     removeTelestrationHook();   // #47/#50 — read-only, and therefore exactly the kind this list loses
